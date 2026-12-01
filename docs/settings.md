@@ -1,5 +1,13 @@
 # Settings ownership and recovery
 
+Settings ownership is checked only when running the installer. There is no
+per-tool settings-stamp hook: changing `/config` settings does not block project
+sessions or require a deployment before tool calls can continue.
+
+When upgrading an installation without `.harness-managed.json`, remove any old
+`PreToolUse` entry for `harness-stamp-gate.sh` manually; without a baseline the
+installer cannot distinguish that entry from an independent hook.
+
 ## Ownership and precedence
 
 `bin/settings-render` recursively merges `settings.json.template` with the
@@ -85,8 +93,7 @@ it outside the public repository and protect backups as private data.
 The baseline must be a regular file, have a supported structure, and hash to the
 saved `managed-v1:` stamp. If it exists but is malformed, unsupported, symlinked,
 or unbound, bootstrap fails before mutation, even when current source entries
-appear to match. The gate checks the current source and stamp directly; it does
-not use the baseline as an alternative authorization for stale sources.
+appear to match. These checks apply to deployment, not ordinary tool calls.
 
 An older baseline may contain the formerly controlled
 `skipDangerousModePermissionPrompt` Boolean. Bootstrap validates the original
@@ -125,16 +132,13 @@ unknown source changes do, until redeployment.
 
 For compatibility, `bin/settings-render --digest` continues to print the SHA-256
 of **exact rendered bytes**, including formatting and the final newline. This
-byte digest is not the new managed stamp. A legacy 64-hex stamp is accepted by
-the gate only when it equals the current renderer byte digest **and** installed
-nonhook controls and required hook entries match the source. Bootstrap writes the versioned stamp on
-the next deployment. An arbitrary legacy hash cannot prove an older controlled
-baseline for a source update.
+byte digest is not the managed stamp. Bootstrap writes the versioned stamp on
+deployment. An arbitrary legacy hash cannot prove an older controlled baseline
+for a source update.
 
-Malformed JSON, duplicate object keys, and non-finite numbers are rejected.
-The gate also rejects missing, malformed, or symlinked installed settings and
-stamps. Read-only tools and the existing bootstrap repair allowance remain
-available during a denial.
+During deployment, malformed JSON, duplicate object keys, non-finite numbers,
+and symlinked installed settings or stamps are rejected. Missing files are
+accepted only where fresh-install or baseline-establishment rules permit.
 
 ## Adopt preferences into the private source
 
@@ -208,6 +212,5 @@ moving an unusable baseline/stamp aside and letting bootstrap establish new stat
 Do not fabricate a baseline to authorize missing/changed managed entries. Symlinked
 installed settings, stamps or baselines require deliberate repair to regular files.
 
-The hook is a consistency aid, **not a security boundary**: removing/disabling
-the hook can prevent it from running. Its denials guide owner repair, and do not
-make hook configuration tamper-proof.
+These are installer consistency checks, not a security boundary or a runtime
+restriction on the owner's settings.

@@ -25,7 +25,7 @@ The installer links the toolkit's instructions, agents, hooks, skills and comman
 - Required hook entries retain their settings and order. Independent additional hooks coexist and are preserved as separately trusted executable integrations, not safety-validated preferences.
 - `bin/settings-render --digest` still hashes exact rendered bytes. Its byte digest is not interchangeable with the managed stamp.
 
-The stamp gate checks controlled JSON semantics and required hook entries. Formatting, object-key order, reviewed preferences and independent hook additions do not invalidate the source stamp. This is an installation-consistency check, not a tamper-proof security boundary.
+The installer checks controlled JSON semantics and required hook entries during deployment. There is no per-tool settings-stamp gate. Settings changes do not prevent normal project sessions from using tools.
 
 ## Refusals and preference adoption
 

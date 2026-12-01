@@ -64,7 +64,6 @@ class BootstrapTests(unittest.TestCase):
                          (ROOT / "settings.json.template", self.repo / "settings.json.template"),
                           (ROOT / "lib" / "__init__.py", self.repo / "lib" / "__init__.py"),
                           (ROOT / "lib" / "settings_policy.py", self.repo / "lib" / "settings_policy.py"),
-                          (ROOT / "hooks" / "harness-stamp-gate.sh", self.repo / "hooks" / "harness-stamp-gate.sh"),
                          (ROOT / "lib" / "private_config.py", self.repo / "lib" / "private_config.py")):
             shutil.copyfile(src, dst)
 
@@ -315,17 +314,6 @@ os.replace(temporary, path)
                                 capture_output=True, text=True, env={**os.environ, "HOME": str(self.home1)})
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def gate(self) -> str:
-        env = {**os.environ, "HOME": str(self.home1)}
-        env.pop("AI_TOOLKIT_CONFIG", None)
-        env.pop("CLAUDE_HARNESS_BYPASS", None)
-        env.pop("HARNESS_STAMP_GATE_REPO_DIR", None)
-        env.pop("HARNESS_STAMP_GATE_STAMP_FILE", None)
-        result = subprocess.run(["bash", str(self.repo / "hooks/harness-stamp-gate.sh")],
-                                input='{"tool_name":"Edit"}', capture_output=True, text=True, env=env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"]
-
     def bootstrap_module(self):
         spec = importlib.util.spec_from_file_location("test_bootstrap_module", self.repo / "bin/bootstrap.py")
         module = importlib.util.module_from_spec(spec)
@@ -356,9 +344,8 @@ os.replace(temporary, path)
         result = self.run_bootstrap(self.home1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(stamp.read_bytes(), before)
-        self.assertEqual(self.gate(), "allow")
 
-    def test_all_reviewed_preferences_survive_redeploy_and_gate(self) -> None:
+    def test_all_reviewed_preferences_survive_redeploy(self) -> None:
         overlay = self.repo / ".private/settings.json"
         overlay.parent.mkdir()
         overlay.write_text('{"model":"initial","theme":"dark"}')
@@ -374,19 +361,16 @@ os.replace(temporary, path)
         installed.pop("model")  # An intentional deletion must beat overlay defaults.
         installed.update(wanted)
         self.settings_path().write_text(json.dumps(installed))
-        self.assertEqual(self.gate(), "allow")
         before_overlay = overlay.read_bytes()
         result = self.run_bootstrap(self.home1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(policy.preferences(json.loads(self.settings_path().read_bytes())), wanted)
         self.assertEqual(overlay.read_bytes(), before_overlay)
-        self.assertEqual(self.gate(), "allow")
         # Source preference additions, changes and removals also leave installed preferences alone.
         overlay.write_text('{"theme":"auto","model":"source-change","voiceEnabled":false}')
         result = self.run_bootstrap(self.home1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(policy.preferences(json.loads(self.settings_path().read_bytes())), wanted)
-        self.assertEqual(self.gate(), "allow")
 
     def test_controlled_source_update_uses_prior_managed_baseline(self) -> None:
         self.assertEqual(self.run_bootstrap(self.home1).returncode, 0)
@@ -394,7 +378,6 @@ os.replace(temporary, path)
         settings = json.loads(template.read_bytes())
         settings["env"] = {"EXAMPLE": "source-value"}
         template.write_text(json.dumps(settings))
-        self.assertEqual(self.gate(), "deny")
         before_settings = self.settings_path().read_bytes()
         dry = self.run_bootstrap(self.home1, "--dry-run")
         self.assertEqual(dry.returncode, 0, dry.stderr)
@@ -404,7 +387,6 @@ os.replace(temporary, path)
         result = self.run_bootstrap(self.home1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(self.settings_path().read_bytes())["env"], settings["env"])
-        self.assertEqual(self.gate(), "allow")
 
     def test_controlled_drift_and_invalid_preferences_fail_before_mutation_or_adoption(self) -> None:
         self.assertEqual(self.run_bootstrap(self.home1).returncode, 0)
@@ -442,7 +424,6 @@ os.replace(temporary, path)
         settings = json.loads(original)
         settings["theme"] = "light"
         self.settings_path().write_text(json.dumps(settings, sort_keys=True))
-        self.assertEqual(self.gate(), "allow")
         upgraded = self.run_bootstrap(self.home1)
         self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
         self.assertTrue(stamp.read_text().startswith("managed-v1:"))
@@ -479,7 +460,6 @@ os.replace(temporary, path)
         self.assertEqual(json.loads(overlay.read_bytes()), {
             "theme": "light", "voice": {"enabled": True}, "env": {"EXAMPLE": "hidden-value"}})
         self.assertEqual(json.loads(self.settings_path().read_bytes()), installed)
-        self.assertEqual(self.gate(), "allow")
 
     def test_adopt_refuses_unattended_and_declined_confirmation(self) -> None:
         self.assertEqual(self.run_bootstrap(self.home1).returncode, 0)
@@ -515,7 +495,6 @@ os.replace(temporary, path)
         self.assertEqual(result, 0, output)
         after = policy.loads_object(renderer.render(self.repo / "settings.json.template", overlay, str(self.home1.resolve())))
         self.assertEqual(policy.managed_stamp(before), policy.managed_stamp(after))
-        self.assertEqual(self.gate(), "allow")
 
     def test_adoption_rejects_a_proposal_that_changes_controlled_source_before_confirmation(self) -> None:
         self.assertEqual(self.run_bootstrap(self.home1).returncode, 0)
@@ -717,7 +696,6 @@ os.replace(temporary, path)
                 self.independent_installer(action)
                 before = self.settings_path().read_bytes()
                 wanted = json.loads(before)
-                self.assertEqual(self.gate(), "allow")
                 dry = self.run_bootstrap(self.home1, "--dry-run")
                 self.assertEqual(dry.returncode, 0, dry.stderr)
                 if action != "delete":
@@ -763,7 +741,6 @@ os.replace(temporary, path)
         private = json.loads(overlay.read_bytes())
         private["hooks"]["Stop"][0]["hooks"][0]["command"] = "synthetic-private-owned-new"
         overlay.write_text(json.dumps(private))
-        self.assertEqual(self.gate(), "deny")
         dry = self.run_bootstrap(self.home1, "--dry-run")
         self.assertEqual(dry.returncode, 0, dry.stderr)
         self.assertIn('hooks event "PreToolUse" source entry 1 changed', dry.stdout)
@@ -787,7 +764,6 @@ os.replace(temporary, path)
         self.assertNotIn("synthetic-independent", self.baseline_path().read_text())
         self.assertNotEqual((self.home1 / ".claude/.harness-stamp").read_bytes(), old_stamp)
         self.assertTrue(policy.matches_expected(installed, record["controlled"]))
-        self.assertEqual(self.gate(), "allow")
         before_repeat = self.settings_path().read_bytes()
         self.assertEqual(self.run_bootstrap(self.home1).returncode, 0)
         self.assertEqual(self.settings_path().read_bytes(), before_repeat)
@@ -853,7 +829,6 @@ os.replace(temporary, path)
             with self.subTest(stamp=value[:12]):
                 self.baseline_path().unlink()
                 stamp.write_text(value)
-                self.assertEqual(self.gate(), "allow")
                 result = self.run_bootstrap(self.home1)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(self.settings_path().read_bytes()), wanted)
@@ -883,7 +858,6 @@ os.replace(temporary, path)
         result = self.run_bootstrap(self.home1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.baseline_path().is_file())
-        self.assertEqual(self.gate(), "allow")
 
     def test_invalid_or_unbound_baselines_fail_even_when_current_source_matches(self) -> None:
         self.assertEqual(self.run_bootstrap(self.home1).returncode, 0)
@@ -944,7 +918,6 @@ os.replace(temporary, path)
                 record = json.loads(self.baseline_path().read_bytes())
                 self.assertNotIn("skipDangerousModePermissionPrompt", record["controlled"])
                 self.assertEqual(stamp.read_text().strip(), policy.managed_stamp(record["controlled"]))
-                self.assertEqual(self.gate(), "allow")
 
     def test_former_dialog_baseline_still_requires_original_binding_and_boolean_shape(self) -> None:
         self.assertEqual(self.run_bootstrap(self.home1).returncode, 0)
@@ -1039,7 +1012,6 @@ os.replace(temporary, path)
                 wanted = json.loads(self.settings_path().read_bytes())
                 self.assertIn("PermissionRequest", wanted["hooks"])
                 self.assertEqual(self.baseline_path().read_bytes(), baseline_before)
-                self.assertEqual(self.gate(), "allow")
                 self.assertEqual(self.run_bootstrap(self.home1).returncode, 0)
                 self.assertEqual(json.loads(self.settings_path().read_bytes()), wanted)
 

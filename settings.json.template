@@ -13,15 +13,6 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash __HOME__/.claude/hooks/harness-stamp-gate.sh"
-          }
-        ]
-      },
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
             "command": "bash __HOME__/.claude/hooks/work-gate.sh"
           }
         ]

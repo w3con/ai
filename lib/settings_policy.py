@@ -1,4 +1,4 @@
-"""Settings ownership shared by bootstrap and the stamp gate.
+"""Settings ownership used during toolkit deployment.
 
 Only the reviewed preferences below are user-owned. Source hook entries remain
 controlled while independent additions coexist outside the integrity assurance.
@@ -262,14 +262,6 @@ def integrity_differences(source: dict[str, Any], installed: dict[str, Any]) -> 
 
 def matches_expected(installed: dict[str, Any], expected: dict[str, Any]) -> bool:
     return not integrity_differences(expected, installed)
-
-
-def current_stamp(stamp: str | None, installed: dict[str, Any],
-                  expected: dict[str, Any], rendered: bytes) -> bool:
-    """Gate acceptance, including the narrowly scoped first-upgrade legacy path."""
-    return matches_expected(installed, expected) and stamp in {
-        managed_stamp(expected), hashlib.sha256(rendered).hexdigest(),
-    }
 
 
 def baseline_bytes(source: dict[str, Any]) -> bytes:

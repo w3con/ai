@@ -94,8 +94,7 @@ def snapshot_public_tree(source: Path, destination: Path) -> None:
 def migration_test_environment(home: Path) -> dict[str, str]:
     """Isolate HOME without smuggling a scanner path through GITLEAKS_BIN."""
     env = dict(os.environ)
-    for key in ("GITLEAKS_BIN", "AI_TOOLKIT_CONFIG", "CLAUDE_HARNESS_BYPASS",
-                "HARNESS_STAMP_GATE_REPO_DIR", "HARNESS_STAMP_GATE_STAMP_FILE",
+    for key in ("GITLEAKS_BIN", "AI_TOOLKIT_CONFIG",
                 "AI_TOOLKIT_MIGRATION_FAILPOINT"):
         env.pop(key, None)
     env["HOME"] = str(home)
@@ -675,12 +674,6 @@ if projects.is_dir():
         self.assertEqual(state["baseline_mode"], baseline_mode)
         self.assertEqual((recovery / "installed-managed.original").read_bytes(), baseline_before)
         self.assertEqual((recovery / "installed-managed.original").stat().st_mode & 0o777, 0o600)
-        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git status"}})
-        gate = subprocess.run(["bash", str(self.home / ".claude/hooks/harness-stamp-gate.sh")],
-                              input=payload, text=True, capture_output=True, env=env, check=False)
-        self.assertEqual(gate.returncode, 0, gate.stderr)
-        gate_output = json.loads(gate.stdout)["hookSpecificOutput"]
-        self.assertEqual(gate_output["permissionDecision"], "allow", gate_output.get("permissionDecisionReason"))
         rolled_back = cmd([sys.executable, str(MIGRATOR), "--target", str(self.outer), "--rollback"], env=env)
         self.assertEqual(rolled_back.returncode, 0)
         self.assertEqual(baseline.read_bytes(), baseline_before)

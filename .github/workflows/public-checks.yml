@@ -42,7 +42,6 @@ jobs:
 
       - name: Run reproducible no-network examples
         run: |
-          examples/stamp-gate-drift.sh
           examples/working-copy-boundary.sh
 
       - name: Check the full public tree and history
