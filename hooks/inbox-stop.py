@@ -30,6 +30,8 @@ def format_line(raw: str) -> str:
 def main() -> int:
     try:
         payload = json.load(sys.stdin)
+        if payload.get("stop_hook_active"):
+            return 0
         cwd_value = payload.get("cwd") or ""
         if not cwd_value:
             return 0

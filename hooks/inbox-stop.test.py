@@ -14,6 +14,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "hooks" / "inbox-stop.py"
+if len(sys.argv) > 1 and Path(sys.argv[1]).is_file():
+    HOOK = Path(sys.argv.pop(1)).resolve()
 
 
 class InboxStopTests(unittest.TestCase):
@@ -71,6 +73,14 @@ class InboxStopTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(decision["decision"], "block")
         self.assertIn("synthetic message", decision["reason"])
+
+    def test_repeated_stop_does_not_block_on_the_same_message(self) -> None:
+        marker = self.command.with_name("drained")
+        self.command.write_text("from pathlib import Path\n"
+                                "Path(__file__).with_name('drained').touch()\n"
+                                "print('synthetic message')\n", encoding="utf-8")
+        self.assertEqual(self.call({"cwd": str(self.root), "stop_hook_active": True}), (0, ""))
+        self.assertFalse(marker.exists())
 
     def test_configured_root_can_be_any_explicit_path(self) -> None:
         nested = self.root / "nested"
