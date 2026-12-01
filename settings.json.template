@@ -9,15 +9,6 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash __HOME__/.claude/hooks/work-gate.sh"
-          }
-        ]
-      },
-      {
         "matcher": "WebSearch",
         "hooks": [
           {
@@ -43,24 +34,6 @@
             "command": "bash __HOME__/.claude/hooks/memory-store-guard.sh"
           }
         ]
-      },
-      {
-        "matcher": "Write|Edit|NotebookEdit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash __HOME__/.claude/hooks/coordinator-source-gate.sh"
-          }
-        ]
-      },
-      {
-        "matcher": "Grep|Glob|Write|Edit|NotebookEdit|Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 __HOME__/.claude/hooks/knowledge-index-notice.py"
-          }
-        ]
       }
     ],
     "Stop": [
@@ -83,14 +56,6 @@
           {
             "type": "command",
             "command": "python3 __HOME__/.claude/hooks/skill-mcp-refs.py"
-          },
-          {
-            "type": "command",
-            "command": "bash __HOME__/.claude/hooks/workspace-root-notice.sh"
-          },
-          {
-            "type": "command",
-            "command": "python3 __HOME__/.claude/hooks/knowledge-index-notice.py"
           }
         ]
       }
