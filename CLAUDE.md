@@ -16,6 +16,14 @@ Before changing files, identify the repository root and read its local instructi
 
 When requirements are ambiguous in a way that changes the result, clarify them before implementation. For implementation details within an agreed scope, use the simplest approach consistent with existing interfaces and record material trade-offs with the work.
 
+- Use one designated writer to main; other workers use separate branches or working copies.
+- Track merging, release/deployment and real use separately: a merge does not establish a release.
+- State what each change replaces and removes. At acceptance, compare delivered scope and measured size with the approved plan.
+- Review the whole system periodically, with authority to remove obsolete or duplicate parts within the agreed scope.
+- Add a new protective rule only after a repeated problem; state what existing rule or mechanism it replaces.
+- Keep code suitable for public sharing and working records private; exclude those records from public exports.
+- Have independent code and test reviewers assess the work; the implementer's own checks do not replace either review.
+
 ## Configuration and privacy
 
 The repository is the shared toolkit. Machine-specific settings and project-specific integrations belong in ignored `.private/` configuration or another explicitly configured private root, not in shared defaults. The installer and settings renderer are authoritative for supported configuration fields; consult their current help and behavior before invoking them.

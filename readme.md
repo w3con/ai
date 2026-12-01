@@ -25,6 +25,8 @@ Clone this repository to any local directory and run `./bootstrap.sh` from the c
 
 The installer works without private repositories or a private knowledge base. Optional private integrations are not required for core installation. For a clean installation, review generated settings and verify the reported exit status. The installer is the source of truth for exact supported targets and options.
 
+For updates and deployment of the toolkit itself, see [maintaining and deploying the toolkit](docs/deployment.md).
+
 ## Optional settings overlay
 
 An ignored `.private/settings.json` may supply local settings. The shared renderer recursively merges JSON objects; arrays and scalar values in the overlay replace the corresponding base values. Omit the overlay when it is not needed. Do not commit rendered machine settings, credentials, or private configuration. An external private root is supported only when explicitly configured by the installed implementation.
