@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """webscrape — full text of one web page through a provider chain, standard library only.
 
-Tries providers in order — Firecrawl, then Tavily Extract, then a plain HTTP GET with
-HTML-to-text conversion (see PROVIDERS below) — and prints exactly one JSON object to
+Tries a plain HTTP GET with HTML-to-text conversion, then Tavily Extract, then
+Firecrawl for pages that need rendering, and prints exactly one JSON object to
 stdout describing the first provider that returned page text. All diagnostics (skips,
 HTTP errors, empty pages) go to stderr, never stdout.
 
-Use it for pages the built-in fetch tool reads badly: content built by scripts, PDFs,
-sites that block bots. For a page that a plain fetch reads fine, prefer the fetch tool.
+Use it to read pages economically: plain fetch is accepted only for HTTP 200 HTML or
+text with at least 2,000 readable characters. Known binary URLs go straight to Extract.
 
 Every call is first looked up in a 15-minute, on-disk cache keyed by provider + URL
 (~/.cache/ai-toolkit/webscrape/); a hit never touches the network and sets "cached":
 true. On a cache miss, each provider is throttled independently (a per-provider
 timestamp file in the same cache directory) before the HTTP request is made, and HTTP
 429/5xx responses are retried up to twice with exponential backoff before falling
-through to the next provider. --no-cache bypasses the cache entirely, both for reading
-and for writing. The cache holds the full page text; --max-chars is applied on output.
+through to the next provider. Failed URLs are remembered for 24 hours; provider quota
+errors pause that provider across both web tools for six hours. --no-cache bypasses
+page and failure caches, not quota pauses. The cache holds the full page text;
+--max-chars is applied on output. Each HTTP attempt is recorded without URL or query
+in ~/.cache/ai-toolkit/web-spend.jsonl.
 
 Usage:
     webscrape https://example.test/page
@@ -23,7 +26,7 @@ Usage:
     webscrape --no-cache https://example.test/page
 
 Output contract (stdout, one line, unless --text is given):
-    {"provider": "firecrawl", "url": "...", "title": "...", "content": "...",
+    {"provider": "plain", "url": "...", "title": "...", "content": "...",
      "chars": 1234, "truncated": false, "cached": false}
 
 "chars" is the length of the returned "content"; "truncated" is true when the page text
@@ -47,11 +50,13 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
+from http.client import HTTPException
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -67,6 +72,7 @@ PLAIN_TIMEOUT_SECONDS = 10
 # Largest response body any provider may deliver; the plain provider cuts at this size.
 MAX_BODY_BYTES = 5 * 1024 * 1024
 DEFAULT_MAX_CHARS = 20000
+MIN_PLAIN_CHARS = 2000
 
 # --- Throttling, retry and disk cache ---------------------------------------
 #
@@ -74,6 +80,10 @@ DEFAULT_MAX_CHARS = 20000
 # not Dev/ai/): it is per-machine state, never git-tracked.
 CACHE_DIR = Path.home() / ".cache" / "ai-toolkit" / "webscrape"
 CACHE_TTL_SECONDS = 15 * 60
+FAILURE_TTL_SECONDS = 24 * 60 * 60
+QUOTA_TTL_SECONDS = 6 * 60 * 60
+_url_failure = False
+_provider_unavailable = False
 
 # Minimum seconds between two requests to the same provider.
 THROTTLE_MIN_INTERVAL_SECONDS = {
@@ -93,10 +103,91 @@ def log(message):
     print(message, file=sys.stderr)
 
 
+def _write_json(path, value):
+    """Unique temporary files keep concurrent writers from sharing a partial record."""
+    temporary = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            json.dump(value, handle)
+        temporary.replace(path)
+    except OSError as exc:
+        log(f"webscrape: could not write cache state: {exc}")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _quota_until(name):
+    try:
+        until = json.loads((CACHE_DIR.parent / f"quota_{name}.json").read_text())["until"]
+        now = time.time()
+        return until if type(until) in (int, float) and now < until <= now + QUOTA_TTL_SECONDS else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _quota_error(name, status, body):
+    text = body.decode("utf-8", errors="replace") if isinstance(body, bytes) else body
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            error = data.get("error", "")
+            if isinstance(error, dict):
+                error = " ".join(str(error.get(key, "")) for key in ("code", "message", "detail"))
+            text = " ".join((str(error), str(data.get("message", "")), str(data.get("detail", "")))) \
+                if data.get("success") is not True else ""
+    except ValueError:
+        pass
+    text = text.lower()
+    return ((name == "tavily" and status == 432) or
+            (name == "firecrawl" and (status == 402 or "credits" in text or "insufficient" in text)) or
+            (name == "brave" and status == 429 and "quota" in text))
+
+
+def _quota_message(name, until):
+    return f"{name}: skipped until {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(until))} (quota)"
+
+
+def _quota_notices():
+    return [_quota_message(p["name"], until) for p in PROVIDERS
+            if (until := _quota_until(p["name"]))]
+
+
+def _record_spend(name, status, body=b""):
+    credits = 0
+    if status is not None and not _quota_error(name, status, body):
+        if name == "firecrawl" and (200 <= status < 300 or status in (403, 404)):
+            credits = 1  # Includes returned error pages; this is an estimate, not billing data.
+        elif name == "tavily" and 200 <= status < 300:
+            try:
+                data = json.loads(body)
+                credits = 0.2 * len(data.get("results") or []) if isinstance(data, dict) else 0
+            except ValueError:
+                pass
+    record = {"time": time.time(), "tool": "webscrape", "provider": name,
+              "kind": "extract" if name == "tavily" else "scrape", "http_status": status,
+              "estimated_credit_cost": credits, "cwd": os.getcwd()}
+    try:
+        path = CACHE_DIR.parent / "web-spend.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, (json.dumps(record) + "\n").encode())
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        log(f"webscrape: could not write spend log: {exc}")
+
+
 def announce(failures):
     """Name every provider that did not work, on a run that succeeded anyway as much
     as on one that did not. A provider failing silently costs a little on every later
     call, and nobody ever finds out why."""
+    quotas = _quota_notices()
+    names = {line.partition(":")[0] for line in quotas}
+    failures = [line for line in failures if line.partition(":")[0] not in names] + quotas
     if not failures:
         return
     log("")
@@ -159,26 +250,49 @@ def _fetch_with_retry(name, req, timeout=PLAIN_TIMEOUT_SECONDS, body_log_chars=5
     here, and signalled to the caller by returning None; callers must not log the same
     failure again. Returns (status, body, content_type) on success, with the body cut at
     max_bytes. This function is the only HTTP boundary the tests replace."""
+    global _url_failure, _provider_unavailable
     attempt = 0
     while True:
+        if _quota_until(name):
+            _provider_unavailable = True
+            return None
+        status = None
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 content_type = resp.headers.get("Content-Type", "") if resp.headers else ""
-                return resp.status, resp.read(max_bytes), content_type
+                status = resp.status
+                body = resp.read(max_bytes)
         except urllib.error.HTTPError as e:
-            body = e.read()
-            retryable = e.code == 429 or e.code >= 500
+            status, content_type = e.code, ""
+            try:
+                body = e.read(max_bytes)
+            except (OSError, HTTPException):
+                body = b""
+        except (urllib.error.URLError, TimeoutError, OSError, HTTPException) as e:
+            _provider_unavailable = True
+            _record_spend(name, status)
+            log(f"{name}: network error: {e}")
+            return None
+        _record_spend(name, status, body)
+        if _quota_error(name, status, body):
+            _provider_unavailable = True
+            _write_json(CACHE_DIR.parent / f"quota_{name}.json", {"until": time.time() + QUOTA_TTL_SECONDS})
+            return None
+        if status >= 400:
+            retryable = status == 429 or status >= 500
             if retryable and attempt < MAX_RETRIES:
                 wait = RETRY_BACKOFF_BASE_SECONDS * (2 ** attempt)
-                log(f"{name}: HTTP {e.code}, retrying in {wait:.1f}s ({attempt + 1}/{MAX_RETRIES})")
+                log(f"{name}: HTTP {status}, retrying in {wait:.1f}s ({attempt + 1}/{MAX_RETRIES})")
                 _sleep_monotonic(wait)
                 attempt += 1
                 continue
-            log(f"{name}: HTTP {e.code}: {body[:body_log_chars]!r}")
+            log(f"{name}: HTTP {status}: {body[:body_log_chars]!r}")
+            if name == "plain" and status in (403, 404, 410):
+                _url_failure = True
+            else:
+                _provider_unavailable = True
             return None
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            log(f"{name}: network error: {e}")
-            return None
+        return status, body, content_type
 
 
 def _cache_key(provider, url):
@@ -215,17 +329,22 @@ def _save_cache(key, payload):
     """Write payload under `key`, wall-clock timestamped. Written to a temp file and
     renamed into place (atomic on POSIX) so a concurrent reader never sees a
     half-written file. A cache write failure is logged and never fails the run."""
+    _write_json(_cache_path(key), {"stored_at": time.time(), "payload": payload})
+
+
+def _failure_path(url):
+    return CACHE_DIR / ("failed_" + hashlib.sha256(url.encode()).hexdigest() + ".json")
+
+
+def _load_failure(url):
     try:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        path = _cache_path(key)
-        tmp_path = path.with_suffix(".tmp")
-        tmp_path.write_text(
-            json.dumps({"stored_at": time.time(), "payload": payload}, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        tmp_path.replace(path)
-    except OSError as e:
-        log(f"webscrape: could not write cache: {e}")
+        record = json.loads(_failure_path(url).read_text())
+        age = time.time() - record["stored_at"]
+        failures = record["failures"]
+        return record if 0 <= age < FAILURE_TTL_SECONDS and isinstance(failures, list) \
+            and all(isinstance(line, str) for line in failures) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def _throttle_wait(name):
@@ -259,12 +378,15 @@ def _throttle_wait(name):
 
 def _parse_json(name, body):
     """Parse a provider response body as a JSON object, logging once on failure."""
+    global _provider_unavailable
     try:
         parsed = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        _provider_unavailable = True
         log(f"{name}: could not parse response as JSON: {e}")
         return None
     if not isinstance(parsed, dict):
+        _provider_unavailable = True
         log(f"{name}: unexpected response shape")
         return None
     return parsed
@@ -276,6 +398,7 @@ def _parse_json(name, body):
 # success, or None after logging the cause. Empty page text counts as failure.
 
 def scrape_firecrawl(url, api_key):
+    global _url_failure
     payload = {"url": url, "formats": ["markdown"], "onlyMainContent": True}
     req = urllib.request.Request(
         "https://api.firecrawl.dev/v2/scrape",
@@ -299,10 +422,15 @@ def scrape_firecrawl(url, api_key):
     if parsed is None:
         return None
     if parsed.get("success") is False:
+        _url_failure = True
         log(f"firecrawl: request reported failure: {str(parsed.get('error') or '')[:300]}")
         return None
 
     data = parsed.get("data") or {}
+    if str((data.get("metadata") or {}).get("statusCode")) in ("403", "404"):
+        _url_failure = True
+        log("firecrawl: returned a blocked or missing page")
+        return None
     content = (data.get("markdown") or "").strip()
     if not content:
         log("firecrawl: empty page text")
@@ -312,6 +440,7 @@ def scrape_firecrawl(url, api_key):
 
 
 def scrape_tavily(url, api_key):
+    global _url_failure
     payload = {
         "api_key": api_key,
         "urls": [url],
@@ -341,6 +470,7 @@ def scrape_tavily(url, api_key):
     # alongside an otherwise successful response, so it is checked first.
     failed = parsed.get("failed_results") or []
     if failed:
+        _url_failure = True
         first = failed[0]
         reason = first.get("error") if isinstance(first, dict) else first
         log(f"tavily: extraction failed: {str(reason or '')[:300]}")
@@ -435,6 +565,12 @@ def _charset(content_type):
 
 
 def scrape_plain(url, api_key):
+    global _url_failure
+    if urllib.parse.urlparse(url).path.lower().endswith(
+            (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".zip",
+             ".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp3", ".mp4")):
+        log("plain: binary URL; using extraction providers")
+        return None
     req = urllib.request.Request(
         url,
         headers={
@@ -453,7 +589,7 @@ def scrape_plain(url, api_key):
         return None
     status, body, content_type = result
 
-    if status >= 400:
+    if status != 200:
         log(f"plain: HTTP {status}")
         return None
 
@@ -464,14 +600,7 @@ def scrape_plain(url, api_key):
         text = body.decode("utf-8", errors="replace")
 
     is_html = mime in ("text/html", "application/xhtml+xml")
-    if not mime:
-        # No Content-Type header: sniff the start of the body.
-        is_html = text.lstrip()[:200].lower().startswith(("<!doctype html", "<html"))
-        if not is_html and b"\x00" in body[:1024]:
-            log("plain: binary content without a Content-Type")
-            return None
-    elif not is_html and not (mime.startswith("text/") or mime.endswith(("+json", "+xml"))
-                              or mime in ("application/json", "application/xml")):
+    if not is_html and not mime.startswith("text/"):
         log(f"plain: cannot read content type {mime}")
         return None
 
@@ -479,8 +608,9 @@ def scrape_plain(url, api_key):
         title, content = html_to_text(text)
     else:
         title, content = "", text.strip()
-    if not content:
-        log("plain: empty page text")
+    if len(content) < MIN_PLAIN_CHARS:
+        _url_failure = True
+        log(f"plain: fewer than {MIN_PLAIN_CHARS} readable characters")
         return None
     return {"title": title, "content": content}
 
@@ -489,9 +619,9 @@ def scrape_plain(url, api_key):
 # .env/environment variable that holds its key (None if no key is needed), and the
 # function that scrapes the page.
 PROVIDERS = [
-    {"name": "firecrawl", "key_env": "FIRECRAWL_API_KEY", "func": scrape_firecrawl},
-    {"name": "tavily", "key_env": "TAVILY_API_KEY", "func": scrape_tavily},
     {"name": "plain", "key_env": None, "func": scrape_plain},
+    {"name": "tavily", "key_env": "TAVILY_API_KEY", "func": scrape_tavily},
+    {"name": "firecrawl", "key_env": "FIRECRAWL_API_KEY", "func": scrape_firecrawl},
 ]
 
 
@@ -505,7 +635,10 @@ def _http_url(value):
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         prog="webscrape",
-        description="Full text of one web page (Firecrawl -> Tavily Extract -> plain GET).",
+        description="Read pages: plain GET (HTTP 200 HTML/text, at least 2,000 readable "
+                    "characters) -> Tavily Extract -> Firecrawl. Binary URLs go to Extract. "
+                    "Page cache: 15 minutes; failed URLs: 24 hours; shared provider quota "
+                    "pauses: 6 hours. Network attempts are logged without query or URL.",
     )
     parser.add_argument("url", type=_http_url, help="http(s) URL of the page to read")
     output_group = parser.add_mutually_exclusive_group()
@@ -517,7 +650,7 @@ def parse_args(argv):
     parser.add_argument(
         "--no-cache",
         action="store_true",
-        help="bypass the on-disk cache entirely — no read, no write",
+        help="bypass page and failed-URL caches; provider quota pauses still apply",
     )
     args = parser.parse_args(argv)
     if args.max_chars < 1:
@@ -553,8 +686,24 @@ def emit(result, args):
 
 
 def main(argv=None):
+    global _url_failure, _provider_unavailable
+    _url_failure = False
+    _provider_unavailable = False
     args = parse_args(sys.argv[1:] if argv is None else argv)
     url = args.url
+    if not args.no_cache:
+        for provider in PROVIDERS:
+            cached = _load_cache(_cache_key(provider["name"], url))
+            if cached is not None and (provider["name"] != "plain" or
+                                       len(cached.get("content", "")) >= MIN_PLAIN_CHARS):
+                announce(_quota_notices())
+                emit(build_result(cached, args, True), args)
+                return 0
+        failed = _load_failure(url)
+        if failed:
+            announce(["cached URL failure (24-hour record); no network requests",
+                      *failed["failures"], *_quota_notices()])
+            return 3
     dotenv = load_dotenv(ENV_CANDIDATES)
     # One line per provider that did not answer, in chain order. Printed by announce()
     # at the end of every run, successful or not.
@@ -564,10 +713,17 @@ def main(argv=None):
         name = provider["name"]
         key_env = provider["key_env"]
 
+        until = _quota_until(name)
+        if until:
+            _provider_unavailable = True
+            failures.append(_quota_message(name, until))
+            continue
+
         api_key = None
         if key_env is not None:
             api_key = get_key(key_env, dotenv)
             if not api_key:
+                _provider_unavailable = True
                 log(f"{name}: skipped, no {key_env} in .env or environment")
                 failures.append(f"{name}: missing {key_env} in the optional .env file and environment")
                 continue
@@ -575,30 +731,30 @@ def main(argv=None):
         # Cache is checked before throttling: a hit must never touch the network and
         # never pay a throttle sleep.
         cache_key = _cache_key(name, url)
-        if not args.no_cache:
-            cached_page = _load_cache(cache_key)
-            if cached_page is not None:
-                announce(failures)
-                emit(build_result(cached_page, args, True), args)
-                return 0
-
         _throttle_wait(name)
 
         try:
             page = provider["func"](url, api_key)
         except Exception as e:
+            _provider_unavailable = True
             log(f"{name}: unexpected error: {e}")
             failures.append(f"{name}: request failed — {e}")
             continue
 
         if page is None:
             # The provider function already logged the specific cause.
-            failures.append(f"{name}: returned no page text (see earlier diagnostic)")
+            until = _quota_until(name)
+            failures.append(_quota_message(name, until) if until else
+                            f"{name}: returned no page text (see earlier diagnostic)")
             continue
 
         page = {"provider": name, "url": url, "title": page["title"], "content": page["content"]}
         if not args.no_cache:
             _save_cache(cache_key, page)
+            try:
+                _failure_path(url).unlink(missing_ok=True)
+            except OSError as exc:
+                log(f"webscrape: could not clear failed URL record: {exc}")
         announce(failures)
         emit(build_result(page, args, False), args)
         return 0
@@ -606,6 +762,9 @@ def main(argv=None):
     log("webscrape: all providers exhausted with no page text")
     failures.append("all providers were exhausted without a result")
     announce(failures)
+    if not args.no_cache and _url_failure and not _provider_unavailable:
+        _write_json(_failure_path(url), {"stored_at": time.time(),
+                                        "failures": [line for line in failures if "(quota)" not in line]})
     return 3
 
 

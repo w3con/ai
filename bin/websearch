@@ -7,13 +7,14 @@ the first provider that returned results. All diagnostics (skips, HTTP
 errors, empty results) go to stderr, never stdout.
 
 Every call is first looked up in a 15-minute, on-disk cache keyed by
-provider + query + result count (~/.cache/websearch/); a hit never touches
+provider + query + result count (~/.cache/ai-toolkit/websearch/); a hit never touches
 the network and sets "cached": true. On a cache miss, each provider is
 throttled independently (a per-provider timestamp file in the same cache
 directory) before the HTTP request is made, and HTTP 429/5xx responses are
 retried up to twice with exponential backoff before falling through to the
-next provider. --no-cache bypasses the cache entirely, both for reading and
-for writing.
+next provider. Quota errors pause that provider across both web tools for six hours.
+Every HTTP attempt appends status and estimated credits, without query or URL, to
+~/.cache/ai-toolkit/web-spend.jsonl. --no-cache bypasses result caching, not quota pauses.
 
 Usage:
     websearch "open standards for data exchange"
@@ -41,11 +42,13 @@ import json
 import os
 import random
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
+from http.client import HTTPException
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -62,6 +65,7 @@ HTTP_TIMEOUT_SECONDS = 10
 # same files.
 CACHE_DIR = Path.home() / ".cache" / "ai-toolkit" / "websearch"
 CACHE_TTL_SECONDS = 15 * 60
+QUOTA_TTL_SECONDS = 6 * 60 * 60
 
 # The one file hooks/websearch-gate.sh reads. Written only when every
 # provider in the chain has failed, it is the sole thing that lets the
@@ -97,6 +101,80 @@ def log(message):
     print(message, file=sys.stderr)
 
 
+def _write_json(path, value):
+    """Unique temporary files keep concurrent writers from sharing a partial record."""
+    temporary = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            json.dump(value, handle)
+        temporary.replace(path)
+    except OSError as exc:
+        log(f"websearch: could not write cache state: {exc}")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _quota_until(name):
+    try:
+        until = json.loads((CACHE_DIR.parent / f"quota_{name}.json").read_text())["until"]
+        now = time.time()
+        return until if type(until) in (int, float) and now < until <= now + QUOTA_TTL_SECONDS else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _quota_error(name, status, body):
+    text = body.decode("utf-8", errors="replace") if isinstance(body, bytes) else body
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            error = data.get("error", "")
+            if isinstance(error, dict):
+                error = " ".join(str(error.get(key, "")) for key in ("code", "message", "detail"))
+            text = " ".join((str(error), str(data.get("message", "")), str(data.get("detail", "")))) \
+                if data.get("success") is not True else ""
+    except ValueError:
+        pass
+    text = text.lower()
+    return ((name == "tavily" and status == 432) or
+            (name == "firecrawl" and (status == 402 or "credits" in text or "insufficient" in text)) or
+            (name == "brave" and status == 429 and "quota" in text))
+
+
+def _quota_message(name, until):
+    return f"{name}: skipped until {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(until))} (quota)"
+
+
+def _quota_notices():
+    return [_quota_message(p["name"], until) for p in PROVIDERS
+            if (until := _quota_until(p["name"]))]
+
+
+def _record_spend(name, status, body=b"", req=None):
+    credits = 0
+    if status is not None and 200 <= status < 300 and not _quota_error(name, status, body):
+        if name == "firecrawl":
+            credits = 2 * ((json.loads(req.data)["limit"] + 9) // 10)
+        elif name in ("tavily", "brave"):
+            credits = 1
+    record = {"time": time.time(), "tool": "websearch", "provider": name,
+              "kind": "search", "http_status": status, "estimated_credit_cost": credits,
+              "cwd": os.getcwd()}
+    try:
+        path = CACHE_DIR.parent / "web-spend.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, (json.dumps(record) + "\n").encode())
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        log(f"websearch: could not write spend log: {exc}")
+
+
 def normalize_query(query):
     return " ".join(query.lower().split())
 
@@ -120,6 +198,9 @@ def announce(failures):
     """Name every provider that did not work, on a run that succeeded anyway as
     much as on one that did not. A provider failing silently costs a little on
     every later call, and nobody ever finds out why."""
+    quotas = _quota_notices()
+    names = {line.partition(":")[0] for line in quotas}
+    failures = [line for line in failures if line.partition(":")[0] not in names] + quotas
     if not failures:
         return
     log("")
@@ -196,23 +277,38 @@ def _fetch_with_retry(name, req, body_log_chars=500):
     one place. Returns (status, body) on success."""
     attempt = 0
     while True:
+        if _quota_until(name):
+            return None
+        status = None
         try:
             with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
-                return resp.status, resp.read()
+                status = resp.status
+                body = resp.read()
         except urllib.error.HTTPError as e:
-            body = e.read()
-            retryable = e.code == 429 or e.code >= 500
+            status = e.code
+            try:
+                body = e.read()
+            except (OSError, HTTPException):
+                body = b""
+        except (urllib.error.URLError, TimeoutError, OSError, HTTPException) as e:
+            _record_spend(name, status, req=req)
+            log(f"{name}: network error: {e}")
+            return None
+        _record_spend(name, status, body, req)
+        if _quota_error(name, status, body):
+            _write_json(CACHE_DIR.parent / f"quota_{name}.json", {"until": time.time() + QUOTA_TTL_SECONDS})
+            return None
+        if status >= 400:
+            retryable = status == 429 or status >= 500
             if retryable and attempt < MAX_RETRIES:
                 wait = RETRY_BACKOFF_BASE_SECONDS * (2 ** attempt)
-                log(f"{name}: HTTP {e.code}, retrying in {wait:.1f}s ({attempt + 1}/{MAX_RETRIES})")
+                log(f"{name}: HTTP {status}, retrying in {wait:.1f}s ({attempt + 1}/{MAX_RETRIES})")
                 _sleep_monotonic(wait)
                 attempt += 1
                 continue
-            log(f"{name}: HTTP {e.code}: {body[:body_log_chars]!r}")
+            log(f"{name}: HTTP {status}: {body[:body_log_chars]!r}")
             return None
-        except urllib.error.URLError as e:
-            log(f"{name}: network error: {e}")
-            return None
+        return status, body
 
 
 def _cache_key(provider, query, count):
@@ -254,14 +350,7 @@ def _save_cache(key, payload):
     _load_cache can check its age. Written to a temp file and renamed into
     place (POSIX rename is atomic) so a concurrent reader never observes a
     half-written cache file."""
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    path = _cache_path(key)
-    tmp_path = path.with_suffix(".tmp")
-    tmp_path.write_text(
-        json.dumps({"stored_at": time.time(), "payload": payload}, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    tmp_path.replace(path)
+    _write_json(_cache_path(key), {"stored_at": time.time(), "payload": payload})
 
 
 def _throttle_wait(name):
@@ -535,7 +624,9 @@ PROVIDERS = [
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         prog="websearch",
-        description="Provider-chained web search (Tavily -> Brave -> DuckDuckGo).",
+        description="Web search: Tavily -> Firecrawl -> Brave -> DuckDuckGo. "
+                    "Results cached for 15 minutes; quota errors pause a provider for 6 hours "
+                    "across both web tools. Network attempts are logged without query or URL.",
     )
     parser.add_argument("query", nargs="+", help="search query (unquoted words are joined with spaces)")
     output_group = parser.add_mutually_exclusive_group()
@@ -545,7 +636,7 @@ def parse_args(argv):
     parser.add_argument(
         "--no-cache",
         action="store_true",
-        help="bypass the on-disk cache entirely — no read, no write",
+        help="bypass result caching; provider quota pauses still apply",
     )
     # argparse.error() calls parser.exit(2, ...) internally, so a missing
     # query or an unknown flag already produces exit code 2 without any
@@ -566,6 +657,13 @@ def emit(result, args):
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
     query = " ".join(args.query)
+    if not args.no_cache:
+        for provider in PROVIDERS:
+            cached = _load_cache(_cache_key(provider["name"], query, args.count))
+            if cached is not None:
+                announce(_quota_notices())
+                emit({**cached, "cached": True}, args)
+                return 0
     dotenv = load_dotenv(ENV_CANDIDATES)
     # One line per provider that did not answer, in chain order. Printed by
     # announce() at the end of every run, successful or not.
@@ -574,6 +672,11 @@ def main(argv=None):
     for provider in PROVIDERS:
         name = provider["name"]
         key_env = provider["key_env"]
+
+        until = _quota_until(name)
+        if until:
+            failures.append(_quota_message(name, until))
+            continue
 
         api_key = None
         if key_env is not None:
@@ -588,15 +691,6 @@ def main(argv=None):
         # sleep either — sleeping and then serving from cache would be
         # exactly the wasted wait the plan calls out.
         cache_key = _cache_key(name, query, args.count)
-        if not args.no_cache:
-            cached_payload = _load_cache(cache_key)
-            if cached_payload is not None:
-                cached_payload = dict(cached_payload)
-                cached_payload["cached"] = True
-                announce(failures)
-                emit(cached_payload, args)
-                return 0
-
         _throttle_wait(name)
 
         try:
@@ -611,7 +705,9 @@ def main(argv=None):
             # the specific cause — HTTP error, network error, retries
             # exhausted, bad JSON. Logging "zero results" on top of that
             # would be a second message for the one same failure.
-            failures.append(f"{name}: returned no results (see earlier diagnostic)")
+            until = _quota_until(name)
+            failures.append(_quota_message(name, until) if until else
+                            f"{name}: returned no results (see earlier diagnostic)")
             continue
 
         if not results:
