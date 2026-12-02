@@ -17,7 +17,7 @@ Before changing files, identify the repository root and read its local instructi
 When requirements are ambiguous in a way that changes the result, clarify them before implementation. For implementation details within an agreed scope, use the simplest approach consistent with existing interfaces and record material trade-offs with the work.
 
 - Use one designated writer to main; other workers use separate branches or working copies.
-- Track merging, release/deployment and real use separately: a merge does not establish a release.
+- Track merging, release and real use separately: a merge is not a release. Number releases MAJOR.MINOR.PATCH: MINOR when users get a capability they did not have, PATCH for everything else (fixes, internal changes, data layout, limits), MAJOR only by the owner's decision. A release carries everything merged since the previous one. A separately released part keeps its own number by the same rule, and the product's release notes name the part version they ship.
 - State what each change replaces and removes. At acceptance, compare delivered scope and measured size with the approved plan.
 - Review the whole system periodically, with authority to remove obsolete or duplicate parts within the agreed scope.
 - Add a new protective rule only after a repeated problem; state what existing rule or mechanism it replaces.
