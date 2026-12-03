@@ -12,6 +12,8 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -216,6 +218,52 @@ def symlink_problem(source: Path, target: Path) -> str | None:
     return None
 
 
+def broken_memory_link(path: Path) -> str | None:
+    if path.is_symlink() and not path.exists():
+        return (f"memory link has a missing target: {path} -> {os.readlink(path)}; "
+                f"remove only this link with: rm -- {shlex.quote(str(path))}")
+    return None
+
+
+def portability_warnings(root: Path, config: dict[str, Any], overlay: Path | None,
+                         path_resolver: Any) -> list[str]:
+    """Advisory source checks: never print commands, credentials or other values."""
+    absolute = re.compile(r"(?:^|[\s('\"=])(?:/|[A-Za-z]:[\\/])")
+    warnings = []
+
+    def walk(value, field="", is_root=False):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                yield from walk(item, f"{field}.{key}".lstrip("."),
+                                key == "root" or key.endswith(("_root", "_roots")) or
+                                key in {"repositories", "pull_repositories"})
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                yield from walk(item, f"{field}[{index}]", is_root)
+        elif isinstance(value, str):
+            yield field, value, is_root
+
+    sources = [("config.json", config)]
+    if overlay is not None and overlay.is_file():
+        try:
+            sources.append(("settings.json", policy.loads_object(overlay.read_bytes())))
+        except (OSError, ValueError):
+            pass  # The existing settings preflight reports invalid JSON.
+    for source, data in sources:
+        for field, value, is_root in walk(data):
+            if not field.endswith(("_pattern", "_regex")) and absolute.search(value):
+                warnings.append(f"non-portable absolute path in private {source} at {field}; use __HOME__ or ~")
+            if source == "config.json" and is_root:
+                path = path_resolver(root, value)
+                # Notice subroots are relative to a discovered workspace, not the toolkit.
+                if field.startswith("knowledge_base.notice.") and not Path(os.path.expandvars(
+                        os.path.expanduser(value))).is_absolute():
+                    continue
+                if not path.exists():
+                    warnings.append(f"configured root does not exist: {field} -> {path}")
+    return warnings
+
+
 def input_snapshot(path: Path) -> tuple[Any, ...]:
     """Detect replacement, retargeted links, and byte edits since preflight."""
     try:
@@ -270,7 +318,8 @@ def adoption_overlay(root: Path, overlay: Path, installed: dict[str, Any]) -> tu
 
 
 def prepare_install(root: Path, home: Path, config: dict[str, Any], renderer: Any,
-                    path_resolver: Any, adopt: bool = False) -> tuple[dict[str, Any], list[str]]:
+                    path_resolver: Any, adopt: bool = False,
+                    config_snapshot: tuple[Any, ...] | None = None) -> tuple[dict[str, Any], list[str]]:
     """Read and validate every deployment input before touching the installation."""
     failures: list[str] = []
     claude = home / ".claude"
@@ -292,29 +341,42 @@ def prepare_install(root: Path, home: Path, config: dict[str, Any], renderer: An
     configured_file = os.environ.get("AI_TOOLKIT_CONFIG")
     private_file = Path(configured_file).expanduser().resolve() if configured_file else None
     private_link = root / ".private" / "config.json"
+    config_source = Path(configured_file).expanduser() if configured_file else private_link
+    if config_snapshot is None:
+        config_snapshot = input_snapshot(config_source)
+    if private_file is None and private_link.is_symlink():
+        private_file = private_link.resolve()
+    private_payload = None
     if private_file:
         if not private_file.is_file():
             failures.append(f"configured private settings file is missing: {private_file}")
-        elif private_link.exists() or private_link.is_symlink():
-            if not private_link.is_symlink() or private_link.resolve() != private_file:
-                failures.append(f"{private_link} already contains a different private config; preserve it and configure one source explicitly")
+        else:
+            private_payload = config_snapshot[-1]
+            if not isinstance(private_payload, bytes):
+                raise OSError("private configuration changed since preflight; retry --dry-run")
+            if private_link.exists() or private_link.is_symlink():
+                if not private_link.is_file() or private_link.read_bytes() != private_payload:
+                    failures.append(f"{private_link} already contains a different private config; preserve it and configure one source explicitly")
 
     memory_target = claude / "memory"
     configured_memory = config.get("memory_root")
-    if memory_target.is_symlink() and not memory_target.resolve().is_dir():
+    broken = broken_memory_link(memory_target)
+    if broken:
+        failures.append(broken)
+    elif memory_target.is_symlink() and not memory_target.resolve().is_dir():
         failures.append(f"existing memory symlink does not resolve to a directory: {memory_target}")
     if memory_target.exists() and not memory_target.is_symlink():
         if not memory_target.is_dir():
             failures.append(f"existing memory path is not a directory: {memory_target}")
         memory_root, link_memory = memory_target, False
-    elif memory_target.is_symlink() and configured_memory is None and memory_target.resolve().is_dir():
+    elif not broken and memory_target.is_symlink() and configured_memory is None and memory_target.resolve().is_dir():
         memory_root, link_memory = memory_target.resolve(), False
     else:
         memory_root = path_resolver(root, configured_memory) if configured_memory else \
             home / ".local" / "share" / "ai-toolkit" / "memory"
         if memory_root.exists() and not memory_root.is_dir():
             failures.append(f"configured memory root is not a directory: {memory_root}")
-        if configured_memory is not None or memory_root.exists():
+        if not broken and (configured_memory is not None or memory_root.exists()):
             problem = symlink_problem(memory_root, memory_target)
             if problem:
                 failures.append(problem)
@@ -330,6 +392,10 @@ def prepare_install(root: Path, home: Path, config: dict[str, Any], renderer: An
             projects = []
         for project in projects:
             path = project / "memory"
+            problem = broken_memory_link(path)
+            if problem:
+                failures.append(problem)
+                continue
             if path.is_dir() and not path.is_symlink():
                 try:
                     if next(path.iterdir(), None) is not None:
@@ -388,7 +454,7 @@ def prepare_install(root: Path, home: Path, config: dict[str, Any], renderer: An
     baseline_path = claude / ".harness-managed.json"
     rendered: bytes | None = None
     digest: str | None = None
-    snapshots: dict[Path, tuple[Any, ...]] = {}
+    snapshots: dict[Path, tuple[Any, ...]] = {config_source: config_snapshot}
     adoption: bytes | None = None
     adoption_summary = ""
     preference_summary = ""
@@ -400,14 +466,15 @@ def prepare_install(root: Path, home: Path, config: dict[str, Any], renderer: An
             raise policy.PolicyError("settings overlay path is invalid")
         if overlay.is_symlink() and not overlay.exists():
             raise policy.PolicyError("settings overlay is a broken symlink")
-        config_source = Path(configured_file).expanduser() if configured_file else private_link
         if overlay.resolve() in {path.resolve() for path in
-                                 (settings_path, stamp_path, baseline_path, config_source, root / "settings.json.template")}:
+                                 (settings_path, stamp_path, baseline_path, config_source, private_link,
+                                  root / "settings.json.template")}:
             raise policy.PolicyError("settings_overlay must name a separate private JSON file")
         if baseline_path.is_symlink() or (baseline_path.exists() and not baseline_path.is_file()):
             raise policy.PolicyError("managed source baseline must be a regular file, not a symlink")
-        for path in (settings_path, stamp_path, baseline_path, overlay, root / "settings.json.template", config_source):
-            snapshots[path] = input_snapshot(path)
+        for path in (settings_path, stamp_path, baseline_path, overlay, root / "settings.json.template", config_source, private_link):
+            if path not in snapshots:
+                snapshots[path] = input_snapshot(path)
         source_bytes = renderer.render(root / "settings.json.template", overlay, str(home))
         expected = policy.loads_object(source_bytes)
         policy.validate_preferences(expected)
@@ -446,8 +513,13 @@ def prepare_install(root: Path, home: Path, config: dict[str, Any], renderer: An
     if (root / ".git").is_dir() and git_config.is_symlink():
         failures.append(f"local Git config is a symlink: {git_config}")
 
+    try:
+        warnings = portability_warnings(root, config, overlay, path_resolver)
+    except (OSError, ValueError, RuntimeError) as exc:
+        warnings = [f"could not inspect private path portability ({type(exc).__name__})"]
+
     return {"claude": claude, "link_sources": link_sources, "private_file": private_file,
-            "private_link": private_link, "memory_target": memory_target,
+            "private_link": private_link, "private_payload": private_payload, "memory_target": memory_target,
             "memory_root": memory_root, "link_memory": link_memory,
             "project_memory": project_memory, "extensions": extensions,
             "optional_rules": optional_rules, "settings_path": settings_path,
@@ -456,22 +528,29 @@ def prepare_install(root: Path, home: Path, config: dict[str, Any], renderer: An
             "snapshots": snapshots, "overlay": overlay, "adoption": adoption,
             "adoption_summary": adoption_summary, "preference_summary": preference_summary,
             "controlled_summary": controlled_summary, "hook_summary": hook_summary,
+            "warnings": warnings,
             "exclude": exclude, "git_config": git_config}, failures
 
 
 def install(root: Path, home: Path, dry_run: bool, adopt: bool = False) -> int:
     sys.path.insert(0, str(root))
     try:
-        from lib.private_config import ConfigError, load, resolved_path
+        from lib.private_config import ConfigError, config_path, load, resolved_path
+        config_source = config_path(root)
+        config_snapshot = input_snapshot(config_source)
         config = load(root)
+        check_inputs({config_source: config_snapshot})
     except (ConfigError, OSError, ValueError) as exc:
         print(f"bootstrap: invalid optional private configuration: {exc}", file=sys.stderr)
         return 1
     try:
-        plan, failures = prepare_install(root, home, config, load_renderer(root), resolved_path, adopt)
+        plan, failures = prepare_install(root, home, config, load_renderer(root), resolved_path,
+                                         adopt, config_snapshot)
     except Exception as exc:
         print(f"bootstrap: preflight failed: {exc}", file=sys.stderr)
         return 1
+    for warning in plan["warnings"]:
+        print("WARNING: " + warning, file=sys.stderr)
     if failures:
         for failure in failures:
             print(f"FAILED: {failure}", file=sys.stderr)
@@ -488,6 +567,8 @@ def install(root: Path, home: Path, dry_run: bool, adopt: bool = False) -> int:
         print("[adopt] preference overlay keys: " + (plan["adoption_summary"] or "no changes"))
     if dry_run:
         print("[dry-run] no filesystem changes will be made")
+        if plan["private_payload"] is not None:
+            print(f"[dry-run] copy private configuration to {plan['private_link']} (mode 0600)")
         for name, source in plan["link_sources"].items():
             print(f"[dry-run] create/update {claude / name} -> {source}")
         if plan["link_memory"]:
@@ -531,13 +612,8 @@ def install(root: Path, home: Path, dry_run: bool, adopt: bool = False) -> int:
         print(f"bootstrap: {exc}", file=sys.stderr)
         return 1
 
-    settings_written = overlay_written = baseline_written = False
+    settings_written = overlay_written = baseline_written = private_written = False
     try:
-        if plan["private_file"]:
-            error = atomic_symlink(plan["private_file"], plan["private_link"], False)
-            if error:
-                raise OSError(error)
-
         claude.mkdir(parents=True, exist_ok=True)
         if plan["stamp_path"].exists():
             plan["stamp_path"].unlink()
@@ -601,6 +677,11 @@ def install(root: Path, home: Path, dry_run: bool, adopt: bool = False) -> int:
         check_inputs({plan["baseline_path"]: plan["snapshots"][plan["baseline_path"]]})
         atomic_text_bytes(plan["baseline_path"], plan["baseline_payload"], 0o600)
         baseline_written = True
+        if plan["private_payload"] is not None:
+            check_inputs({plan["private_link"]: plan["snapshots"][plan["private_link"]]})
+            atomic_text_bytes(plan["private_link"], plan["private_payload"], 0o600)
+            private_written = True
+            print(f"[copy] private configuration: {plan['private_link']} (mode 0600)")
         installation_failpoint("after-settings")
         atomic_text(plan["stamp_path"], plan["digest"] + "\n")
         print(f"[render] {plan['settings_path']}")
@@ -616,6 +697,8 @@ def install(root: Path, home: Path, dry_run: bool, adopt: bool = False) -> int:
             preserve.add(plan["overlay"])
         if not baseline_written:
             preserve.add(plan["baseline_path"])
+        if not private_written:
+            preserve.add(plan["private_link"])
         rollback_failures = transaction.restore(preserve)
         print(f"bootstrap: deployment failed and was rolled back: {exc}", file=sys.stderr)
         if rollback_failures:

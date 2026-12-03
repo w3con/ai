@@ -1011,6 +1011,7 @@ if projects.is_dir():
         self.assertFalse((self.base / ".checkout.migration" / "sync.paused").exists())
 
     def test_explicit_external_private_config_is_updated_and_restored_on_rollback(self) -> None:
+        self.use_real_release_bootstrap()
         external = self.base / "private-config.json"
         original = json.dumps({
             "external_roots": ["/synthetic/private-root"],
@@ -1022,8 +1023,10 @@ if projects.is_dir():
         migrated = json.loads(external.read_text())
         self.assertEqual(migrated["external_roots"], ["/synthetic/private-root"])
         self.assertEqual(migrated["sync"]["pull_repositories"], [])
-        self.assertTrue((self.target / ".private/config.json").is_symlink())
-        self.assertEqual((self.target / ".private/config.json").resolve(), external.resolve())
+        copied = self.target / ".private/config.json"
+        self.assertFalse(copied.is_symlink())
+        self.assertEqual(copied.read_bytes(), external.read_bytes())
+        self.assertEqual(copied.stat().st_mode & 0o777, 0o600)
         rollback = subprocess.run([sys.executable, str(MIGRATOR), "--target", str(self.outer), "--rollback"],
                                   env={**os.environ, "HOME": str(self.home)},
                                   capture_output=True, text=True, check=False)

@@ -18,6 +18,8 @@ Inspect the preview before deployment and require a successful exit status. A fr
 
 The installer links the toolkit's instructions, agents, hooks, skills and commands into the target user's configuration. It combines `settings.json.template` with the configured private overlay and expands `__HOME__`. Valid installed user preferences, including deletions, survive normal redeployment. Machine-specific checkout, memory and integration paths belong in private configuration, not this guide.
 
+To set up another machine, copy only the configuration files of `.private/`, keeping private JSON files mode `0600`; keep session reports, handoffs and backups in ignored `.private/records/`. Use `__HOME__` in settings and `~` in private path values, then run `bash ./bootstrap.sh --dry-run` and `bash ./bootstrap.sh`. Never copy `~/.claude/settings.json` between machines: it is generated for the target home. Preflight reports non-portable paths and missing roots without failing; a broken memory link must be removed using the command it reports before deployment.
+
 ## What successful deployment records
 
 - `~/.claude/.harness-stamp` is written last as `managed-v1:<sha256>`. It hashes canonical controlled source settings, excluding reviewed user preferences.

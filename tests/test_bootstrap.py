@@ -12,6 +12,7 @@ import errno
 import fcntl
 import json
 import os
+import shlex
 import pty
 import select
 import shutil
@@ -136,8 +137,12 @@ class BootstrapTests(unittest.TestCase):
         result = self.run_bootstrap(self.home1, config=config)
         self.assertEqual(result.returncode, 0, result.stderr)
         stored_config = self.repo / ".private/config.json"
-        self.assertTrue(stored_config.is_symlink())
-        self.assertEqual(stored_config.resolve(), config.resolve())
+        self.assertFalse(stored_config.is_symlink())
+        self.assertEqual(stored_config.read_bytes(), config.read_bytes())
+        self.assertEqual(stored_config.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.run_bootstrap(self.home1, config=config).returncode, 0)
+        config.unlink()
+        self.assertEqual(self.run_bootstrap(self.home2).returncode, 0)
         alias = self.home1 / ".claude/hooks/legacy-workspace-start.sh"
         self.assertTrue(alias.is_symlink())
         self.assertEqual(alias.resolve(), (self.repo / "hooks/workspace-root-notice.sh").resolve())
@@ -146,6 +151,116 @@ class BootstrapTests(unittest.TestCase):
                                   "hooks/legacy-workspace-start.sh"], check=False)
         self.assertEqual(ignored.returncode, 0)
         self.assertFalse((self.home1 / ".zshenv").exists())
+
+    def test_imported_config_copy_rolls_back_to_existing_legacy_link(self) -> None:
+        private = self.repo / ".private"
+        private.mkdir()
+        source = self.base / "external-config.json"
+        source.write_text('{"sync":{"pull_repositories":[]}}\n')
+        target = private / "config.json"
+        target.symlink_to(source)
+        before = source.read_bytes()
+        failed = self.run_bootstrap(self.home1, env_extra={"AI_TOOLKIT_BOOTSTRAP_FAILPOINT": "after-settings"})
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(target.resolve(), source.resolve())
+        self.assertEqual(source.read_bytes(), before)
+        self.assertFalse((self.home1 / ".claude/settings.json").exists())
+        result = self.run_bootstrap(self.home1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(target.is_symlink())
+        self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+
+    def test_import_does_not_overwrite_a_different_private_config(self) -> None:
+        private = self.repo / ".private"
+        private.mkdir()
+        target = private / "config.json"
+        target.write_text('{"external_roots":["local"]}')
+        before = target.read_bytes()
+        source = self.base / "external-config.json"
+        source.write_text('{"external_roots":["other"]}')
+        result = self.run_bootstrap(self.home1, config=source)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("different private config", result.stderr)
+        self.assertEqual(target.read_bytes(), before)
+        self.assertFalse(self.home1.exists())
+
+    def test_external_config_cannot_use_its_copy_destination_as_overlay(self) -> None:
+        source = self.base / "external-config.json"
+        source.write_text('{"settings_overlay":".private/config.json"}')
+        for args in (("--dry-run",), ()):
+            result = self.run_bootstrap(self.home1, *args, config=source)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("must name a separate private JSON file", result.stderr)
+            self.assertFalse(self.home1.exists())
+            self.assertFalse((self.repo / ".private").exists())
+
+    def test_config_source_edit_during_preflight_is_preserved_and_refused(self) -> None:
+        from lib import private_config
+        module = self.bootstrap_module()
+        source = self.base / "external-config.json"
+        source.write_text('{"external_roots":["before"]}')
+        original_load = private_config.load
+
+        def edit_after_read(root):
+            config = original_load(root)
+            source.write_text('{"external_roots":["independent edit"]}')
+            return config
+
+        with mock.patch.dict(os.environ, {"AI_TOOLKIT_CONFIG": str(source)}), \
+             mock.patch.object(private_config, "load", side_effect=edit_after_read), \
+             contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(module.install(self.repo, self.home1, False), 1)
+        self.assertIn("independent edit", source.read_text())
+        self.assertFalse(self.home1.exists())
+        self.assertFalse((self.repo / ".private").exists())
+
+    def test_portability_warnings_are_advisory_and_do_not_disclose_commands(self) -> None:
+        private = self.repo / ".private"
+        private.mkdir()
+        config = {"external_roots": [str(self.base / "missing-root")],
+                  "coordinator_source_roots": ["~/portable-source"],
+                  "knowledge_base": {"notice": {"code_roots": ["workspace-code"]}}}
+        (private / "config.json").write_text(json.dumps(config))
+        overlay = private / "settings.json"
+        overlay.write_text(json.dumps({"statusLine": {"command": "/synthetic/helper --hidden-argument"}}))
+        result = self.run_bootstrap(self.home1, "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("non-portable absolute path", result.stderr)
+        self.assertIn("statusLine.command", result.stderr)
+        self.assertIn("configured root does not exist: external_roots[0]", result.stderr)
+        self.assertIn("configured root does not exist: coordinator_source_roots[0]", result.stderr)
+        self.assertNotIn("knowledge_base.notice", result.stderr)
+        self.assertNotIn("hidden-argument", result.stdout + result.stderr)
+        self.assertFalse(self.home1.exists())
+
+    def test_broken_memory_links_report_removal_in_preflight_without_mutation(self) -> None:
+        self.assertEqual(self.run_bootstrap(self.home1).returncode, 0)
+        claude = self.home1 / ".claude"
+        memory = claude / "memory"
+        original = os.readlink(memory)
+        memory.unlink()
+        project_memory = claude / "projects/space project/memory"
+        project_memory.parent.mkdir(parents=True)
+        for path in (memory, project_memory):
+            path.symlink_to(self.base / "missing memory target")
+            owned = [self.settings_path(), self.baseline_path(), claude / ".harness-stamp", self.repo / ".git/config"]
+            before = {item: item.read_bytes() for item in owned}
+            shown = path.parent.resolve() / path.name
+            for args in (("--dry-run",), ()):
+                with self.subTest(path=path, args=args):
+                    result = self.run_bootstrap(self.home1, *args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(str(shown) + " -> " + os.readlink(path), result.stderr)
+                    self.assertIn("rm -- " + shlex.quote(str(shown)), result.stderr)
+                    self.assertNotIn("rolled back", result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual({item: item.read_bytes() for item in owned}, before)
+                    self.assertTrue(path.is_symlink())
+            path.unlink()
+            if path == memory:
+                path.symlink_to(original)
 
     def test_existing_empty_project_memory_directory_is_linked_to_private_store(self) -> None:
         project_memory = self.home1 / ".claude/projects/synthetic-project/memory"
