@@ -235,6 +235,28 @@ class BootstrapTests(unittest.TestCase):
         self.assertNotIn("hidden-argument", result.stdout + result.stderr)
         self.assertFalse(self.home1.exists())
 
+    def test_search_key_file_is_reported_when_missing_or_keyless_without_its_values(self) -> None:
+        env_file = self.repo.resolve() / ".env"
+        cases = ((None, "is missing"),
+                 ("# TAVILY_API_KEY=commented-secret\nBRAVE_API_KEY=\nOTHER=unrelated-secret\n", "sets no search provider key"),
+                 ("FIRECRAWL_API_KEY='synthetic-secret-value'\n", None))
+        for content, expected in cases:
+            with self.subTest(content=content):
+                if content is None:
+                    env_file.unlink(missing_ok=True)
+                else:
+                    env_file.write_text(content, encoding="utf-8")
+                result = self.run_bootstrap(self.home1, "--dry-run")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = result.stdout + result.stderr
+                for secret in ("commented-secret", "unrelated-secret", "synthetic-secret-value"):
+                    self.assertNotIn(secret, output)
+                if expected:
+                    self.assertIn(f"WARNING: {env_file} {expected}", result.stderr)
+                else:
+                    self.assertNotIn(str(env_file), result.stderr)
+                self.assertFalse(self.home1.exists())
+
     def test_broken_memory_links_report_removal_in_preflight_without_mutation(self) -> None:
         self.assertEqual(self.run_bootstrap(self.home1).returncode, 0)
         claude = self.home1 / ".claude"

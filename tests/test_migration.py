@@ -232,6 +232,20 @@ class PublicSnapshotTests(unittest.TestCase):
         self.assertFalse(self.destination.exists())
 
 
+class MigrationMapLocationTests(unittest.TestCase):
+    def test_records_map_takes_precedence_over_a_legacy_map(self) -> None:
+        configured_map = runpy.run_path(str(MIGRATOR))["configured_map"]
+        with tempfile.TemporaryDirectory(prefix="migration-map-test-") as temp:
+            root = Path(temp)
+            (root / ".private/records").mkdir(parents=True)
+            legacy = {"mappings": [{"source": "bin/legacy-tool", "destination": "bin/legacy-tool"}]}
+            (root / ".private/migration-map.json").write_text(json.dumps(legacy), encoding="utf-8")
+            self.assertEqual([entry["source"] for entry in configured_map(root, None)], ["bin/legacy-tool"])
+            records = {"mappings": [{"source": "bin/records-tool", "destination": "bin/records-tool"}]}
+            (root / ".private/records/migration-map.json").write_text(json.dumps(records), encoding="utf-8")
+            self.assertEqual([entry["source"] for entry in configured_map(root, None)], ["bin/records-tool"])
+
+
 class MigrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="toolkit-migration-test-")
@@ -898,6 +912,10 @@ if projects.is_dir():
         self.assertEqual((recovery / "notes.txt").read_text(), "untracked local note\n")
         self.assertEqual((recovery / ".env").read_text(), "SYNTHETIC_LOCAL_VALUE=not-a-secret\n")
         self.assertTrue((recovery / ".private/migration-map.json").is_file())
+        carried = json.loads((self.target / ".private/records/migration-map.json").read_text())
+        self.assertIn({"source": "bin/private-tool", "destination": "bin/private-tool", "kind": "file"},
+                      carried["mappings"])
+        self.assertFalse((self.target / ".private/migration-map.json").exists())
         self.assertIn("old-side", cmd(["git", "-C", str(recovery), "branch", "--list"]).stdout)
         self.assertEqual(cmd(["git", "-C", str(recovery), "show", "old-side:old-side-only.txt"]).stdout,
                          "old branch recovery fixture\n")

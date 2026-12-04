@@ -215,7 +215,13 @@ def locked(directory: Path, *, dry_run: bool = False) -> Iterator[None]:
 
 
 def configured_map(root: Path, explicit: str | None) -> list[dict[str, str]]:
-    path = Path(explicit).expanduser() if explicit else root / ".private" / "migration-map.json"
+    if explicit:
+        path = Path(explicit).expanduser()
+    else:
+        # Session records live in .private/records; older checkouts kept the map beside the configuration.
+        path = root / ".private" / "records" / "migration-map.json"
+        if not path.exists():
+            path = root / ".private" / "migration-map.json"
     mappings: list[dict[str, str]] = []
     if path.exists():
         try:
@@ -921,7 +927,7 @@ def copy_machine_material(old_root: Path, new_root: Path, state_dir: Path,
 
     # Keep explicit mapping metadata locally so a later release migration can
     # carry forward the same private compatibility paths.
-    atomic_json(new_config_dir / "migration-map.json", {"mappings": mappings})
+    atomic_json(new_config_dir / "records" / "migration-map.json", {"mappings": mappings})
 
     old_settings = Path(os.environ.get("HOME", str(Path.home()))) / ".claude" / "settings.json"
     old_template = old_root / "settings.json.template"
@@ -1437,7 +1443,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--revision", help="full immutable commit SHA")
     parser.add_argument("--dry-run", action="store_true", help="inspect and print planned actions without writes or network access")
     parser.add_argument("--rollback", action="store_true", help="restore the preserved original checkout")
-    parser.add_argument("--private-map", help="explicit private mapping JSON; defaults to .private/migration-map.json")
+    parser.add_argument("--private-map", help="explicit private mapping JSON; defaults to .private/records/migration-map.json")
     parser.add_argument("--print-launcher", action="store_true", help="print a pinned, digest-verifying GitHub launcher")
     parser.add_argument("--migrator-sha256", help="full SHA-256 used with --print-launcher")
     args = parser.parse_args(argv)

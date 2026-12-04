@@ -264,6 +264,27 @@ def portability_warnings(root: Path, config: dict[str, Any], overlay: Path | Non
     return warnings
 
 
+# Keys bin/websearch and bin/webscrape use; DuckDuckGo alone needs none.
+SEARCH_PROVIDER_KEYS = ("TAVILY_API_KEY", "FIRECRAWL_API_KEY", "BRAVE_API_KEY")
+
+
+def search_key_warnings(root: Path) -> list[str]:
+    """Name a missing or keyless checkout .env; never read out its values."""
+    env_file = root / ".env"
+    if not env_file.is_file():
+        return [f"{env_file} is missing; web search falls back to DuckDuckGo alone. "
+                "Copy it by hand from the other machine (mode 0600)"]
+    keys = set()
+    for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        key, separator, value = line.strip().partition("=")
+        if separator and not key.startswith("#") and value.strip().strip("\"'"):
+            keys.add(key.strip())
+    if not keys.intersection(SEARCH_PROVIDER_KEYS):
+        return [f"{env_file} sets no search provider key ({', '.join(SEARCH_PROVIDER_KEYS)}); "
+                "web search falls back to DuckDuckGo alone"]
+    return []
+
+
 def input_snapshot(path: Path) -> tuple[Any, ...]:
     """Detect replacement, retargeted links, and byte edits since preflight."""
     try:
@@ -517,6 +538,10 @@ def prepare_install(root: Path, home: Path, config: dict[str, Any], renderer: An
         warnings = portability_warnings(root, config, overlay, path_resolver)
     except (OSError, ValueError, RuntimeError) as exc:
         warnings = [f"could not inspect private path portability ({type(exc).__name__})"]
+    try:
+        warnings += search_key_warnings(root)
+    except OSError as exc:
+        warnings.append(f"could not inspect the search key file ({type(exc).__name__})")
 
     return {"claude": claude, "link_sources": link_sources, "private_file": private_file,
             "private_link": private_link, "private_payload": private_payload, "memory_target": memory_target,

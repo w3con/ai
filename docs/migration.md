@@ -8,7 +8,7 @@ The Python 3 interpreter used for migration and its preflight suite must have th
 
 1. Choose the immutable full commit SHA for the accepted release and its public repository URL.
 2. Compute the SHA-256 digest of the exact `bin/migrate-public-release` file in that commit. The release coordinator supplies both values after acceptance; do not substitute a branch name, tag, or unverified digest.
-3. Review local private mappings in `.private/migration-map.json`. The file is optional and ignored by Git; a legacy `memory/` directory is mapped automatically when found. Add every private tool, skill, or adapter that must stay active. An unmapped file remains in the recovery checkout without being reactivated.
+3. Review local private mappings in `.private/records/migration-map.json` (older checkouts: `.private/migration-map.json`). The file is optional and ignored by Git; a legacy `memory/` directory is mapped automatically when found. Add every private tool, skill, or adapter that must stay active. An unmapped file remains in the recovery checkout without being reactivated.
 4. Close other sessions that may change the checkout. The migrator disables the installed SessionStart synchronization hook, waits for active updater processes to finish, and uses a sibling pause marker honored by the new hook. If it cannot establish a safe pause, it stops before moving the checkout and restores the previous settings.
 
 ## Private mapping format
