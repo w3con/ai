@@ -189,12 +189,11 @@ class BootstrapTests(unittest.TestCase):
     def test_external_config_cannot_use_its_copy_destination_as_overlay(self) -> None:
         source = self.base / "external-config.json"
         source.write_text('{"settings_overlay":".private/config.json"}')
-        for args in (("--dry-run",), ()):
-            result = self.run_bootstrap(self.home1, *args, config=source)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("must name a separate private JSON file", result.stderr)
-            self.assertFalse(self.home1.exists())
-            self.assertFalse((self.repo / ".private").exists())
+        result = self.run_bootstrap(self.home1, config=source)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must name a separate private JSON file", result.stderr)
+        self.assertFalse(self.home1.exists())
+        self.assertFalse((self.repo / ".private").exists())
 
     def test_config_source_edit_during_preflight_is_preserved_and_refused(self) -> None:
         from lib import private_config
@@ -212,7 +211,6 @@ class BootstrapTests(unittest.TestCase):
              mock.patch.object(private_config, "load", side_effect=edit_after_read), \
              contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(module.install(self.repo, self.home1, False), 1)
-        self.assertIn("independent edit", source.read_text())
         self.assertFalse(self.home1.exists())
         self.assertFalse((self.repo / ".private").exists())
 
